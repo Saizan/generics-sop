@@ -1,3 +1,20 @@
+# Unreleased
+
+* The Template Haskell deriving functions now put each nonempty suffix
+  of a generated type-level list in a top-level type synonym. This keeps
+  the types small, also in Core. The code of a datatype is the synonym
+  `<Module><Type>Code`, for example `MainTreeCode`, where `<Module>` is
+  the module name without the dots. GHC does not expand this synonym, so
+  use it instead of `Code` in your own signatures to keep their Core
+  small.
+
+  If the name of a synonym clashes with a different name in scope, the
+  synonym gets primes until its name is free. For example, this occurs
+  for two instances of the same data family in one module.
+
+* Modules that derive instances for a kind-polymorphic datatype with
+  Template Haskell must now enable `PolyKinds`.
+
 # 0.5.1.4 (2023-10-18)
 
 * Compatibility with GHC-9.8 / th-abstraction-0.6

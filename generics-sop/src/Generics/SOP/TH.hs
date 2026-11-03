@@ -12,8 +12,10 @@ module Generics.SOP.TH
   ) where
 
 import Control.Monad (join, replicateM, unless)
+import Data.Char (isAlphaNum, ord)
+import qualified Data.Kind as Kind
 import Data.List (foldl')
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Proxy
 
 -- importing in this order to avoid unused import warning
@@ -21,6 +23,7 @@ import Language.Haskell.TH.Datatype.TyVarBndr
 import Language.Haskell.TH
 import Language.Haskell.TH.Datatype as TH
 import Language.Haskell.TH.Datatype.TyVarBndr
+import Language.Haskell.TH.Syntax (getQ, putQ)
 
 import Generics.SOP.BasicFunctors
 import qualified Generics.SOP.Metadata as SOP
@@ -37,8 +40,9 @@ import Generics.SOP.Universe
 --   * a 'Generic' instance
 --   * a 'HasDatatypeInfo' instance
 --
--- Note that the generated code will require the @TypeFamilies@ and
--- @DataKinds@ extensions to be enabled for the module.
+-- The module that uses the generated code must enable the @TypeFamilies@
+-- and @DataKinds@ extensions. If the datatype is kind-polymorphic, the
+-- module must also enable @PolyKinds@.
 --
 -- /Example:/ If you have the datatype
 --
@@ -69,6 +73,50 @@ import Generics.SOP.Universe
 -- >   datatypeInfo _ =
 -- >     T.demoteDatatypeInfo (Proxy :: Proxy (DatatypeInfoOf Tree))
 --
+-- /Sharing:/ In Core, each 'Z' and 'S' in 'from' and 'to' takes a suffix of
+-- the code as a type argument. With the code written out as above, the size
+-- of these types is cubic in the number of constructors. To keep the types
+-- small, the generated code puts each nonempty suffix of a type-level list
+-- in a top-level type synonym. For @Tree@, the 'Generic' instance is then:
+--
+-- > type MainTreeLeafFields = '[Int]
+-- > type MainTreeNodeFields1 = '[Tree]
+-- > type MainTreeNodeFields = Tree ': MainTreeNodeFields1
+-- > type MainTreeCode1 = '[MainTreeNodeFields]
+-- > type MainTreeCode = MainTreeLeafFields ': MainTreeCode1
+-- >
+-- > instance Generic Tree where
+-- >
+-- >   type Code Tree = MainTreeCode
+-- >
+-- >   from = from'
+-- >     where
+-- >       from' :: Tree -> SOP I MainTreeCode
+-- >       from' (Leaf x)   = SOP (   Z (I x :* Nil))
+-- >       from' (Node l r) = SOP (S (Z (I l :* I r :* Nil)))
+-- >
+-- >   to = to'
+-- >     where
+-- >       to' :: SOP I MainTreeCode -> Tree
+-- >       to' (SOP    (Z (I x :* Nil)))         = Leaf x
+-- >       to' (SOP (S (Z (I l :* I r :* Nil)))) = Node l r
+-- >       to' (SOP (S (S x)))                   = x `seq` error "inaccessible"
+--
+-- Without the local signatures, GHC expands the synonyms. The lists in the
+-- metadata get synonyms in the same way, for example @MainTreeConstructors@
+-- for the list of constructors.
+--
+-- The code of the datatype is the synonym @\<Module\>\<Type\>Code@, where
+-- @\<Module\>@ is the module name without the dots. Its parameters are the
+-- type variables that occur in the code. GHC does not expand this synonym,
+-- so use it instead of 'Code' in your own signatures to keep their Core
+-- small.
+--
+-- The name of a generated type synonym can clash with a different name in
+-- scope. Then the synonym gets primes until its name is free. For example,
+-- this occurs for two instances of the same data family in one module,
+-- because the names contain the name of the family.
+--
 -- /Limitations:/ Generation does not work for GADTs, for
 -- datatypes that involve existential quantification, for
 -- datatypes with unboxed fields.
@@ -89,9 +137,10 @@ deriveGenericOnly n =
 deriveGenericSubst :: Name -> (Name -> Q Type) -> Q [Dec]
 deriveGenericSubst n f = do
   dec <- reifyDatatype n
-  ds1 <- withDataDec dec (deriveGenericForDataDec  f)
-  ds2 <- withDataDec dec (deriveMetadataForDataDec f)
-  return (ds1 ++ ds2)
+  withSynonyms $ do
+    ds1 <- withDataDec dec (deriveGenericForDataDec  f)
+    ds2 <- withDataDec dec (deriveMetadataForDataDec f)
+    return (ds1 ++ ds2)
 
 -- | Variant of 'deriveGenericOnly' that allows to restrict the type parameters.
 --
@@ -100,7 +149,7 @@ deriveGenericSubst n f = do
 deriveGenericOnlySubst :: Name -> (Name -> Q Type) -> Q [Dec]
 deriveGenericOnlySubst n f = do
   dec <- reifyDatatype n
-  withDataDec dec (deriveGenericForDataDec f)
+  withSynonyms $ withDataDec dec (deriveGenericForDataDec f)
 
 -- | Like 'deriveGenericOnly', but don't derive class instance, only functions.
 --
@@ -121,6 +170,9 @@ deriveGenericOnlySubst n f = do
 -- > toTree (SOP (S (Z (I l :* I r :* Nil)))) = Node l r
 -- > toTree (SOP (S (S x)))                   = x `seq` error "inaccessible"
 --
+-- As with 'deriveGeneric', the suffixes of the code are type synonyms (see
+-- /Sharing/ there), and the generated code has @type TreeCode = MainTreeCode@.
+--
 -- @since 0.2
 --
 deriveGenericFunctions :: Name -> String -> String -> String -> Q [Dec]
@@ -129,12 +181,12 @@ deriveGenericFunctions n codeName fromName toName = do
   let fromName' = mkName fromName
   let toName'   = mkName toName
   dec <- reifyDatatype n
-  withDataDec dec $ \_variant _cxt name bndrs instTys cons -> do
-    let codeType = codeFor varT cons                     -- '[ '[Int], '[Tree, Tree] ]
+  withSynonyms $ withDataDec dec $ \_variant _cxt name bndrs instTys cons -> do
+    let codeType = codeFor bndrs name varT cons           -- MainTreeCode
     let origType = appTysSubst varT name instTys         -- Tree
     let repType  = [t| SOP I $(appTyVars varT codeName' bndrs) |] -- SOP I TreeCode
     sequence
-      [ tySynD codeName' bndrs codeType                 -- type TreeCode = '[ '[Int], '[Tree, Tree] ]
+      [ tySynD codeName' bndrs codeType                 -- type TreeCode = MainTreeCode
       , sigD fromName' [t| $origType -> $repType |]     -- fromTree :: Tree -> SOP I TreeCode
       , embedding fromName' cons                        -- fromTree ... =
       , sigD toName' [t| $repType -> $origType |]       -- toTree :: SOP I TreeCode -> Tree
@@ -180,30 +232,47 @@ deriveMetadataValue n codeName datatypeInfoName = do
 -- >   T.ADT "Main" "Tree"
 -- >     [ T.Constructor "Leaf", T.Constructor "Node" ]
 --
+-- As with 'deriveGeneric', the lists in the metadata are type synonyms (see
+-- /Sharing/ there).
+--
 -- @since 0.3.0.0
 --
 deriveMetadataType :: Name -> String -> Q [Dec]
 deriveMetadataType n datatypeInfoName = do
   let datatypeInfoName' = mkName datatypeInfoName
   dec <- reifyDatatype n
-  withDataDec dec $ \ variant _ctx name _bndrs _instTys cons ->
+  withSynonyms $ withDataDec dec $ \ variant _ctx name _bndrs _instTys cons ->
     sequence
       [ tySynD datatypeInfoName' [] (metadataType' variant name cons) ]
 
 deriveGenericForDataDec ::
   (Name -> Q Type) -> DatatypeVariant -> Cxt -> Name -> [TyVarBndrVis] -> [Type] -> [TH.ConstructorInfo] -> Q [Dec]
-deriveGenericForDataDec f _variant _cxt name _bndrs instTys cons = do
+deriveGenericForDataDec f _variant _cxt name bndrs instTys cons = do
   let typ = appTysSubst f name instTys
-  deriveGenericForDataType f typ cons
+  deriveGenericForDataType f bndrs name typ cons
 
-deriveGenericForDataType :: (Name -> Q Type) -> Q Type -> [TH.ConstructorInfo] -> Q [Dec]
-deriveGenericForDataType f typ cons = do
-  let codeSyn = tySynInstDCompat ''Generics.SOP.Universe.Code Nothing [typ] (codeFor f cons)
+deriveGenericForDataType ::
+  (Name -> Q Type) -> [TyVarBndrVis] -> Name -> Q Type -> [TH.ConstructorInfo] -> Q [Dec]
+deriveGenericForDataType f bndrs name typ cons = do
+  code <- codeFor bndrs name f cons
+  let rep = [t| SOP I $(return code) |]
   inst <- instanceD
             (cxt [])
             [t| Generic $typ |]
-            [codeSyn, embedding 'from cons, projection 'to cons]
+            [ tySynInstDCompat ''Generics.SOP.Universe.Code Nothing [typ] (return code)
+            , method 'from [t| $typ -> $rep |] (`embedding` cons)
+            , method 'to   [t| $rep -> $typ |] (`projection` cons)
+            ]
   return [inst]
+  where
+    -- Without the signatures, GHC expands the synonyms in the types of 'S'
+    -- and 'Z' in Core, and these types are cubic in the number of
+    -- constructors. The signatures are local, because instance signatures
+    -- need InstanceSigs.
+    method :: Name -> Q Type -> (Name -> Q Dec) -> Q Dec
+    method m ty body = do
+      n <- newName (nameBase m)
+      funD m [clause [] (normalB (varE n)) [sigD n ty, body n]]
 
 deriveMetadataForDataDec ::
   (Name -> Q Type) -> DatatypeVariant -> Cxt -> Name -> [TyVarBndrVis] -> [Type] -> [TH.ConstructorInfo] -> Q [Dec]
@@ -226,15 +295,99 @@ deriveMetadataForDataType variant name typ cons = do
   return [md]
 
 {-------------------------------------------------------------------------------
+  Sharing generated types via type synonyms
+
+  In Core, each 'Z' and 'S' in 'from' and 'to' takes a suffix of the code as
+  a type argument. To keep these types small, we put each nonempty suffix of
+  a generated list in a top-level type synonym.
+-------------------------------------------------------------------------------}
+
+-- | All the synonyms generated in this module, newest first.
+newtype Synonyms = Synonyms [Dec]
+
+synonyms :: Q [Dec]
+synonyms = maybe [] (\ (Synonyms ds) -> ds) <$> getQ
+
+withSynonyms :: Q [Dec] -> Q [Dec]
+withSynonyms q = do
+  old <- length <$> synonyms
+  ds  <- q
+  new <- synonyms
+  return (reverse (take (length new - old) new) ++ ds)
+
+-- | The synonym has a kind signature, because GHC cannot always infer the
+-- kind. For example, the code of an enumeration type contains only empty
+-- lists.
+share :: [TyVarBndrVis] -> String -> Q Kind -> Q Type -> Q Type
+share bndrs base k t = do
+  rhs <- SigT <$> t <*> k
+  n   <- claimName base
+  ds  <- synonyms
+  let vs = filter ((`elem` freeVariables rhs) . tvName) bndrs
+  putQ (Synonyms (TySynD n vs rhs : ds))
+  return (foldl' AppT (ConT n) (map (VarT . tvName) vs))
+
+-- | Add primes, not numbers, until the name is free. The names of list
+-- suffixes already end with numbers.
+claimName :: String -> Q Name
+claimName base = do
+  inScope <- lookupTypeName base
+  ds      <- synonyms
+  if isJust inScope || base `elem` [nameBase n | TySynD n _ _ <- ds]
+    then claimName (base ++ "'")
+    else return (mkName base)
+
+sharedList :: [TyVarBndrVis] -> String -> Q Kind -> [Q Type] -> Q Type
+sharedList bndrs base k = go (0 :: Int)
+  where
+    go _ []       = promotedNilT
+    go i (t : ts) =
+      share bndrs (if i == 0 then base else base ++ show i) (appT listT k)
+        [t| $promotedConsT $t $(go (i + 1) ts) |]
+
+-- | The prefix of the synonym names. It contains the module, because a module
+-- can derive two datatypes with the same name, for example
+-- @Data.Monoid.First@ and @Data.Semigroup.First@.
+typeBase :: Name -> String
+typeBase n = filter (/= '.') (nameModule' n) ++ identComponent n
+
+identComponent :: Name -> String
+identComponent = concatMap encodeChar . nameBase
+
+encodeChar :: Char -> String
+encodeChar c
+  | isAlphaNum c || c == '_' || c == '\'' = [c]
+  | otherwise                             =
+      fromMaybe ('_' : show (ord c)) (lookup c symbolNames)
+
+symbolNames :: [(Char, String)]
+symbolNames =
+  [ ('(', "L"),     (')', "R"),      ('[', "LB"),      (']', "RB")
+  , (',', "Comma"), (':', "Colon"),  ('.', "Dot"),     ('-', "Minus")
+  , ('>', "Gt"),    ('<', "Lt"),     ('+', "Plus"),    ('*', "Star")
+  , ('/', "Slash"), ('=', "Equals"), ('|', "Bar"),     ('&', "Amp")
+  , ('^', "Hat"),   ('%', "Percent"),('$', "Dollar"),  ('!', "Bang")
+  , ('#', "Hash"),  ('?', "Question"),('@', "At"),     ('~', "Tilde")
+  , ('\\', "Backslash")
+  ]
+
+{-------------------------------------------------------------------------------
   Computing the code for a data type
 -------------------------------------------------------------------------------}
 
-codeFor :: (Name -> Q Type) -> [TH.ConstructorInfo] -> Q Type
-codeFor f = promotedTypeList . map go
+-- | The code of a datatype without constructors gets a synonym too, so that
+-- users can refer to the code of each datatype in the same way.
+codeFor :: [TyVarBndrVis] -> Name -> (Name -> Q Type) -> [TH.ConstructorInfo] -> Q Type
+codeFor bndrs name f cs
+  | null cs   = share bndrs base [t| [[Kind.Type]] |] promotedNilT
+  | otherwise = sharedList bndrs base [t| [Kind.Type] |] (map go cs)
   where
+    base = typeBase name ++ "Code"
+
     go :: TH.ConstructorInfo -> Q Type
-    go c = do (_, ts) <- conInfo c
-              promotedTypeListSubst f ts
+    go c = do (n, ts) <- conInfo c
+              sharedList bndrs (typeBase name ++ identComponent n ++ "Fields")
+                [t| Kind.Type |] (map (>>= substType f) ts)
 
 {-------------------------------------------------------------------------------
   Computing the embedding/projection pair
@@ -396,24 +549,29 @@ metadataType' dataVariant typeName cs = md
        | otherwise
        = [t| 'SOP.T.ADT     $(stringT (nameModule' typeName))
                             $(stringT (nameBase typeName))
-                            $(promotedTypeList $ map mdCon cs)
-                            $(promotedTypeListOfList $ map mdStrictness cs)
+                            $(shared "Constructors" [t| SOP.T.ConstructorInfo |] (map mdCon cs))
+                            $(shared "Strictnesses" [t| [SOP.T.StrictnessInfo] |] (map mdStrictness cs))
            |]
 
-    mdStrictness :: TH.ConstructorInfo -> Q [Q Type]
+    -- Metadata contains no type variables.
+    shared :: String -> Q Kind -> [Q Type] -> Q Type
+    shared suffix = sharedList [] (typeBase typeName ++ suffix)
+
+    mdStrictness :: TH.ConstructorInfo -> Q Type
     mdStrictness ci@(ConstructorInfo { constructorName       = n
                                      , constructorStrictness = bs }) =
       checkForGADTs ci $ mdConStrictness n bs
 
-    mdConStrictness :: Name -> [FieldStrictness] -> Q [Q Type]
+    mdConStrictness :: Name -> [FieldStrictness] -> Q Type
     mdConStrictness n bs = do
       dss <- reifyConStrictness n
-      return (zipWith (\ (FieldStrictness su ss) ds ->
-        [t| 'SOP.T.StrictnessInfo
-          $(mdTHUnpackedness     su)
-          $(mdTHStrictness       ss)
-          $(mdDecidedStrictness  ds)
-        |]) bs dss)
+      shared (identComponent n ++ "Strictnesses") [t| SOP.T.StrictnessInfo |]
+        (zipWith (\ (FieldStrictness su ss) ds ->
+          [t| 'SOP.T.StrictnessInfo
+            $(mdTHUnpackedness     su)
+            $(mdTHStrictness       ss)
+            $(mdDecidedStrictness  ds)
+          |]) bs dss)
 
     mdCon :: TH.ConstructorInfo -> Q Type
     mdCon ci@(ConstructorInfo { constructorName    = n
@@ -422,7 +580,9 @@ metadataType' dataVariant typeName cs = md
       case conVariant of
         NormalConstructor    -> [t| 'SOP.T.Constructor $(stringT (nameBase n)) |]
         RecordConstructor ts -> [t| 'SOP.T.Record      $(stringT (nameBase n))
-                                                       $(promotedTypeList (map mdField ts))
+                                                       $(shared (identComponent n ++ "FieldInfos")
+                                                                [t| SOP.T.FieldInfo |]
+                                                                (map mdField ts))
                                   |]
         InfixConstructor     -> do
           fixity <- reifyFixity n
@@ -497,18 +657,6 @@ stringT = litT . strTyLit
 
 natT :: Int -> Q Type
 natT = litT . numTyLit . fromIntegral
-
-promotedTypeList :: [Q Type] -> Q Type
-promotedTypeList []     = promotedNilT
-promotedTypeList (t:ts) = [t| $promotedConsT $t $(promotedTypeList ts) |]
-
-promotedTypeListOfList :: [Q [Q Type]] -> Q Type
-promotedTypeListOfList =
-  promotedTypeList . map (join . fmap promotedTypeList)
-
-promotedTypeListSubst :: (Name -> Q Type) -> [Q Type] -> Q Type
-promotedTypeListSubst _ []     = promotedNilT
-promotedTypeListSubst f (t:ts) = [t| $promotedConsT $(t >>= substType f) $(promotedTypeListSubst f ts) |]
 
 appsT :: Name -> [Q Type] -> Q Type
 appsT n = foldl' appT (conT n)
