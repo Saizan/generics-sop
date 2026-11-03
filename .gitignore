@@ -6,3 +6,4 @@
 dist/
 dist-newstyle/
 .ghc.environment.*
+generics-sop/bench/core-size.out/

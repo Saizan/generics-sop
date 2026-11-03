@@ -42,7 +42,7 @@ maintainer:          andres@well-typed.com
 category:            Generics
 build-type:          Simple
 cabal-version:       >=1.10
-extra-source-files:  CHANGELOG.md doctest.sh
+extra-source-files:  CHANGELOG.md doctest.sh bench/core-size.sh
 tested-with:         GHC == 8.0.2, GHC == 8.2.2, GHC == 8.4.4, GHC == 8.6.5, GHC == 8.8.4, GHC == 8.10.7, GHC == 9.0.2, GHC == 9.2.7, GHC == 9.4.4, GHC == 9.6.6, GHC == 9.8.4, GHC == 9.10.1, GHC == 9.12.1, GHC == 9.14.1
 
 source-repository head
@@ -137,6 +137,27 @@ benchmark generics-sop-bench
                        SOPBench.Roundtrip
                        SOPBench.Eq
                        SOPBench.Show
+                       -- Only bench/core-size.sh uses these modules. They are
+                       -- here so that the build checks them.
+                       CoreSize.S10.GGP
+                       CoreSize.S10.TH
+                       CoreSize.S10.THNoSig
+                       CoreSize.S20.GGP
+                       CoreSize.S20.TH
+                       CoreSize.S20.THNoSig
+                       CoreSize.S30.GGP
+                       CoreSize.S30.TH
+                       CoreSize.S30.THNoSig
+
+  -- GHCs before 9.2.7 take too long to compile these.
+  if impl(ghc >= 9.2.7)
+    other-modules:
+                       CoreSize.S40.GGP
+                       CoreSize.S40.TH
+                       CoreSize.S40.THNoSig
+                       CoreSize.S80.GGP
+                       CoreSize.S80.TH
+                       CoreSize.S80.THNoSig
   hs-source-dirs:      bench
   default-language:    Haskell2010
   ghc-options:         -Wall

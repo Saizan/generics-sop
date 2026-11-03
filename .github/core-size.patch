@@ -1,0 +1,19 @@
+haskell-ci has no hook to add a step, so this patch adds the step.
+cabal.haskell-ci lists this patch, so the step stays when you generate the
+workflow again. haskell-ci gives the target file to patch(1) on the command
+line, so the file names below are only for information.
+
+The step shows the Core sizes of derived Generic instances for each compiler
+in the matrix. No step compares them with a baseline, so read them in the log.
+--- a/.github/workflows/haskell-ci.yml
++++ b/.github/workflows/haskell-ci.yml
+@@ -269,6 +269,9 @@
+       - name: build
+         run: |
+           $CABAL v2-build $ARG_COMPILER $ARG_TESTS $ARG_BENCH all --write-ghc-environment-files=always
++      - name: core size
++        run: |
++          PATH="$(dirname "$HC"):$PATH" bash ${PKGDIR_generics_sop}/bench/core-size.sh
+       - name: tests
+         run: |
+           $CABAL v2-test $ARG_COMPILER $ARG_TESTS $ARG_BENCH all --test-show-details=direct
